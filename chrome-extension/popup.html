@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PyIDM</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <div class="header">
+      <div class="logo">
+        <span class="logo-icon">⬇</span>
+        <span class="logo-text">PyIDM</span>
+      </div>
+      <div class="status" id="status">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">Checking...</span>
+      </div>
+    </div>
+
+    <!-- URL Input -->
+    <div class="input-group">
+      <input type="text" id="urlInput" placeholder="Paste a URL to download..." spellcheck="false">
+      <button id="pasteBtn" class="btn-icon" title="Paste from clipboard">📋</button>
+    </div>
+
+    <!-- Send Button -->
+    <button id="sendBtn" class="btn-primary" disabled>
+      <span class="btn-icon-glyph">⬇</span>
+      Send to PyIDM
+    </button>
+
+    <!-- Active Downloads -->
+    <div class="section-header" id="downloadsHeader" style="display:none">
+      <span>Active Downloads</span>
+      <span class="badge" id="downloadCount">0</span>
+    </div>
+    <div id="downloadsList" class="downloads-list"></div>
+
+    <!-- Footer -->
+    <div class="footer">
+      <button id="openPyidm" class="btn-link">Open PyIDM</button>
+      <span class="separator">•</span>
+      <button id="settingsBtn" class="btn-link">Settings</button>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -15,6 +15,12 @@ namespace PyIDM
         private readonly System.Windows.Forms.Timer _refreshTimer;
         private readonly List<ListViewItem> _allItems = new();
         private string _activeCategory = "All";
+        private float _fadeOpacity = 0f;
+        private bool _fadeInActive = true;
+
+        // ── Animated progress bar state ─────────────────────────────────
+        private readonly Dictionary<string, float> _animatedProgress = new();
+        private readonly Dictionary<string, float> _prevSpeed = new();
 
         // ── Controls ────────────────────────────────────────────────────
         private MenuStrip _menuStrip = null!;
@@ -35,9 +41,68 @@ namespace PyIDM
         {
             InitializeComponent();
             WireEngine();
-            _refreshTimer = new System.Windows.Forms.Timer { Interval = 500 };
-            _refreshTimer.Tick += (_, _) => RefreshList();
+
+            // Start HTTP API server for Chrome extension
+            _engine.StartApiServer(19530);
+
+            _refreshTimer = new System.Windows.Forms.Timer { Interval = 33 };
+            _refreshTimer.Tick += (_, _) => OnTick();
             _refreshTimer.Start();
+        }
+
+        // ── Animation Tick ──────────────────────────────────────────────
+        private void OnTick()
+        {
+            bool needsRedraw = false;
+
+            // Fade-in animation
+            if (_fadeInActive)
+            {
+                _fadeOpacity = Math.Min(1f, _fadeOpacity + 0.04f);
+                Opacity = Anim.EaseOutCubic(_fadeOpacity);
+                if (_fadeOpacity >= 1f) _fadeInActive = false;
+                needsRedraw = true;
+            }
+
+            // Animate progress bars toward target
+            foreach (ListViewItem li in _downloadList.Items)
+            {
+                if (li.Tag is not DownloadInfo info) continue;
+                string key = info.Url;
+                float target = (float)info.Progress;
+
+                if (!_animatedProgress.ContainsKey(key))
+                    _animatedProgress[key] = 0f;
+
+                float current = _animatedProgress[key];
+                float diff = target - current;
+                if (MathF.Abs(diff) > 0.1f)
+                {
+                    _animatedProgress[key] = current + diff * 0.12f;
+                    needsRedraw = true;
+                }
+                else if (MathF.Abs(diff) > 0.01f)
+                {
+                    _animatedProgress[key] = target;
+                    needsRedraw = true;
+                }
+
+                // Smooth speed value
+                float speedTarget = (float)info.Speed;
+                if (!_prevSpeed.ContainsKey(key))
+                    _prevSpeed[key] = 0f;
+                float prevSpd = _prevSpeed[key];
+                if (MathF.Abs(speedTarget - prevSpd) > 1)
+                {
+                    _prevSpeed[key] = prevSpd + (speedTarget - prevSpd) * 0.15f;
+                    needsRedraw = true;
+                }
+            }
+
+            if (needsRedraw)
+                _downloadList.Invalidate();
+
+            UpdateStatusBar();
         }
 
         // ── Component Setup ─────────────────────────────────────────────
@@ -45,15 +110,15 @@ namespace PyIDM
         {
             SuspendLayout();
 
-            // Form
             Text = "PyIDM";
-            Size = new Size(1050, 680);
+            Size = new Size(1100, 700);
             MinimumSize = new Size(850, 500);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = DarkColors.Base;
             ForeColor = DarkColors.Text;
             Font = new Font("Segoe UI", 9f);
             KeyPreview = true;
+            Opacity = 0;
             KeyDown += MainForm_KeyDown;
 
             BuildMenuStrip();
@@ -62,7 +127,6 @@ namespace PyIDM
             BuildSplitContainer();
             BuildStatusStrip();
 
-            Controls.Add(_downloadList);
             Controls.Add(_splitContainer);
             Controls.Add(_toolStrip);
             Controls.Add(_menuStrip);
@@ -79,21 +143,20 @@ namespace PyIDM
             {
                 BackColor = DarkColors.Mantle,
                 ForeColor = DarkColors.Text,
-                Renderer = new DarkMenuRenderer()
+                Renderer = new DarkMenuRenderer(),
+                Padding = new Padding(4, 2, 0, 2)
             };
 
-            // File
             var fileMenu = new ToolStripMenuItem("File");
             fileMenu.DropDownItems.AddRange(new ToolStripItem[]
             {
                 MakeMenuItem("New Download", Keys.Control | Keys.N, (_, _) => ShowAddUrlDialog()),
                 MakeMenuItem("Paste URL", Keys.Control | Keys.V, (_, _) => PasteUrlFromClipboard()),
-                MakeMenuItem("Import URLs…", Keys.None, (_, _) => ImportUrlsFromFile()),
+                MakeMenuItem("Import URLs\u2026", Keys.None, (_, _) => ImportUrlsFromFile()),
                 new ToolStripSeparator(),
                 MakeMenuItem("Exit", Keys.Alt | Keys.F4, (_, _) => Close())
             });
 
-            // Edit
             var editMenu = new ToolStripMenuItem("Edit");
             editMenu.DropDownItems.AddRange(new ToolStripItem[]
             {
@@ -101,7 +164,6 @@ namespace PyIDM
                 MakeMenuItem("Delete", Keys.Delete, (_, _) => DeleteSelected())
             });
 
-            // Downloads
             var dlMenu = new ToolStripMenuItem("Downloads");
             dlMenu.DropDownItems.AddRange(new ToolStripItem[]
             {
@@ -110,9 +172,8 @@ namespace PyIDM
                 MakeMenuItem("Clear Completed", Keys.None, (_, _) => ClearCompleted())
             });
 
-            // Help
             var helpMenu = new ToolStripMenuItem("Help");
-            helpMenu.DropDownItems.Add(MakeMenuItem("About", Keys.None, (_, _) => ShowAbout()));
+            helpMenu.DropDownItems.Add(MakeMenuItem("About PyIDM", Keys.None, (_, _) => ShowAbout()));
 
             _menuStrip.Items.AddRange(new ToolStripItem[] { fileMenu, editMenu, dlMenu, helpMenu });
         }
@@ -131,38 +192,42 @@ namespace PyIDM
             _toolStrip = new ToolStrip
             {
                 BackColor = DarkColors.Mantle,
-                ForeColor = DarkColors.Text,
+                ForeColor = DarkColors.Subtext1,
                 Renderer = new DarkToolStripRenderer(),
                 GripStyle = ToolStripGripStyle.Hidden,
-                Padding = new Padding(6, 2, 6, 2),
-                ImageScalingSize = new Size(20, 20)
+                Padding = new Padding(8, 2, 8, 2),
+                ImageScalingSize = new Size(20, 20),
+                CanOverflow = false
             };
 
             _toolStrip.Items.AddRange(new ToolStripItem[]
             {
-                MakeToolStripButton("New Download", "＋", (_, _) => ShowAddUrlDialog()),
-                MakeToolStripButton("Paste URL", "📋", (_, _) => PasteUrlFromClipboard()),
+                MakeToolStripButton("\u2795", "New Download", DarkColors.Green, (_, _) => ShowAddUrlDialog()),
+                MakeToolStripButton("\uD83D\uDCCB", "Paste URL", DarkColors.Lavender, (_, _) => PasteUrlFromClipboard()),
                 new ToolStripSeparator(),
-                MakeToolStripButton("Resume", "▶", (_, _) => ResumeSelected()),
-                MakeToolStripButton("Pause", "⏸", (_, _) => PauseSelected()),
-                MakeToolStripButton("Cancel", "⏹", (_, _) => CancelSelected()),
-                MakeToolStripButton("Delete", "✕", (_, _) => DeleteSelected()),
+                MakeToolStripButton("\u25B6", "Resume", DarkColors.Green, (_, _) => ResumeSelected()),
+                MakeToolStripButton("\u23F8", "Pause", DarkColors.Yellow, (_, _) => PauseSelected()),
+                MakeToolStripButton("\u23F9", "Cancel", DarkColors.Red, (_, _) => CancelSelected()),
+                MakeToolStripButton("\u2715", "Delete", DarkColors.Maroon, (_, _) => DeleteSelected()),
                 new ToolStripSeparator(),
-                MakeToolStripButton("Settings", "⚙", (_, _) => ShowSettings())
+                MakeToolStripButton("\u2699", "Settings", DarkColors.Subtext1, (_, _) => ShowSettings())
             });
         }
 
-        private static ToolStripButton MakeToolStripButton(string text, string glyph, EventHandler handler)
+        private static ToolStripButton MakeToolStripButton(string glyph, string tooltip, Color hoverColor, EventHandler handler)
         {
-            var btn = new ToolStripButton(text)
+            var btn = new ToolStripButton
             {
                 DisplayStyle = ToolStripItemDisplayStyle.Text,
-                Font = new Font("Segoe UI", 14f),
+                Font = new Font("Segoe UI", 13f),
                 ForeColor = DarkColors.Subtext0,
                 Text = glyph,
-                ToolTipText = text,
-                Padding = new Padding(4, 0, 4, 0)
+                ToolTipText = tooltip,
+                Padding = new Padding(5, 0, 5, 0),
+                Margin = new Padding(1)
             };
+            btn.MouseEnter += (_, _) => btn.ForeColor = hoverColor;
+            btn.MouseLeave += (_, _) => btn.ForeColor = DarkColors.Subtext0;
             btn.Click += handler;
             return btn;
         }
@@ -189,19 +254,25 @@ namespace PyIDM
             });
         }
 
-        // ── Split Container (Categories + List) ─────────────────────────
+        // ── Split Container ─────────────────────────────────────────────
         private void BuildSplitContainer()
         {
             _splitContainer = new SplitContainer
             {
                 Dock = DockStyle.Fill,
                 BackColor = DarkColors.Base,
-                SplitterDistance = 170,
-                SplitterWidth = 3,
+                SplitterDistance = 180,
+                SplitterWidth = 2,
                 FixedPanel = FixedPanel.Panel1
             };
             _splitContainer.Panel1.BackColor = DarkColors.Mantle;
             _splitContainer.Panel2.BackColor = DarkColors.Base;
+            _splitContainer.Paint += (_, e) =>
+            {
+                using var pen = new Pen(DarkColors.Surface0);
+                e.Graphics.DrawLine(pen, _splitContainer.SplitterDistance + 1, 0,
+                    _splitContainer.SplitterDistance + 1, _splitContainer.Height);
+            };
 
             BuildCategoryTree();
             BuildDownloadList();
@@ -218,13 +289,13 @@ namespace PyIDM
                 BackColor = DarkColors.Mantle,
                 ForeColor = DarkColors.Text,
                 BorderStyle = BorderStyle.None,
-                Font = new Font("Segoe UI", 10f),
+                Font = new Font("Segoe UI Semibold", 9.5f),
                 ShowLines = false,
                 ShowPlusMinus = false,
                 ShowRootLines = false,
                 FullRowSelect = true,
                 HideSelection = false,
-                ItemHeight = 36,
+                ItemHeight = 38,
                 Padding = new Padding(4, 8, 0, 8),
                 ShowNodeToolTips = true
             };
@@ -232,11 +303,17 @@ namespace PyIDM
             _categoryTree.DrawNode += CategoryTree_DrawNode;
 
             string[] categories = { "All", "General", "Documents", "Music", "Videos", "Images", "Software", "Archives" };
-            string[] icons = { "📁", "📄", "📝", "🎵", "🎬", "🖼", "💿", "📦" };
+            string[] icons = { "\uD83D\uDCC1", "\uD83D\uDCC4", "\uD83D\uDCDD", "\uD83C\uDFB5", "\uD83C\uDFAC", "\uD83D\uDDBC\uFE0F", "\uD83D\uDCBF", "\uD83D\uDCE6" };
+            Color[] colors = { DarkColors.Lavender, DarkColors.Subtext1, DarkColors.Blue, DarkColors.Pink,
+                               DarkColors.Peach, DarkColors.Sky, DarkColors.Teal, DarkColors.Sapphire };
 
             for (int i = 0; i < categories.Length; i++)
             {
-                var node = new TreeNode($"  {icons[i]}  {categories[i]}") { Tag = categories[i] };
+                var node = new TreeNode($"  {icons[i]}  {categories[i]}")
+                {
+                    Tag = categories[i],
+                    ForeColor = colors[i]
+                };
                 _categoryTree.Nodes.Add(node);
             }
 
@@ -254,25 +331,32 @@ namespace PyIDM
         private void CategoryTree_DrawNode(object? sender, DrawTreeNodeEventArgs e)
         {
             var tree = (TreeView)sender!;
-            bool isSelected = (e.Node == tree.SelectedNode);
+            bool isSelected = e.Node == tree.SelectedNode;
 
             var bgColor = isSelected ? DarkColors.Surface0 : DarkColors.Mantle;
-            var fgColor = isSelected ? DarkColors.Text : DarkColors.Subtext0;
+            var fgColor = isSelected ? DarkColors.Text : (e.Node?.ForeColor ?? DarkColors.Subtext0);
 
             using var bgBrush = new SolidBrush(bgColor);
             e.Graphics.FillRectangle(bgBrush, e.Bounds);
 
             if (isSelected)
             {
-                using var borderPen = new Pen(DarkColors.Blue, 2);
-                e.Graphics.DrawRectangle(borderPen, 0, e.Bounds.Y, tree.Width - 1, e.Bounds.Height - 1);
+                using var leftPen = new Pen(DarkColors.Mauve, 3);
+                e.Graphics.DrawLine(leftPen, 0, e.Bounds.Y + 4, 0, e.Bounds.Bottom - 4);
+
+                using var bg2 = new SolidBrush(DarkColors.Surface1);
+                var selRect = new Rectangle(2, e.Bounds.Y + 2, tree.Width - 4, e.Bounds.Height - 4);
+                using var path = RoundedRect(selRect, 6);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.FillPath(bg2, path);
             }
 
-            TextRenderer.DrawText(e.Graphics, e.Node.Text, tree.Font, e.Bounds, fgColor,
+            var textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, e.Node?.Text ?? "", tree.Font, textRect, fgColor,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
         }
 
-        // ── Download List View ──────────────────────────────────────────
+        // ── Download List ───────────────────────────────────────────────
         private void BuildDownloadList()
         {
             _downloadList = new ListView
@@ -293,10 +377,10 @@ namespace PyIDM
 
             _downloadList.Columns.AddRange(new[]
             {
-                new ColumnHeader { Text = "File Name", Width = 320 },
+                new ColumnHeader { Text = "File Name", Width = 340 },
                 new ColumnHeader { Text = "Size", Width = 90, TextAlign = HorizontalAlignment.Right },
-                new ColumnHeader { Text = "Progress", Width = 140, TextAlign = HorizontalAlignment.Center },
-                new ColumnHeader { Text = "Speed", Width = 90, TextAlign = HorizontalAlignment.Right },
+                new ColumnHeader { Text = "Progress", Width = 160, TextAlign = HorizontalAlignment.Center },
+                new ColumnHeader { Text = "Speed", Width = 100, TextAlign = HorizontalAlignment.Right },
                 new ColumnHeader { Text = "ETA", Width = 80, TextAlign = HorizontalAlignment.Center },
                 new ColumnHeader { Text = "Status", Width = 100, TextAlign = HorizontalAlignment.Center }
             });
@@ -304,174 +388,216 @@ namespace PyIDM
             _downloadList.DrawColumnHeader += DownloadList_DrawColumnHeader;
             _downloadList.DrawSubItem += DownloadList_DrawSubItem;
             _downloadList.DoubleClick += (_, _) => OpenSelectedFolder();
+
+            // Mouse hover tracking for smooth row highlights
+            _downloadList.MouseMove += (_, e) =>
+            {
+                int oldHover = _hoveredRow;
+                var hit = _downloadList.HitTest(e.Location);
+                _hoveredRow = hit.Item?.Index ?? -1;
+                if (oldHover != _hoveredRow)
+                {
+                    if (oldHover >= 0 && oldHover < _downloadList.Items.Count)
+                        _downloadList.Invalidate(_downloadList.Items[oldHover].Bounds);
+                    if (_hoveredRow >= 0 && _hoveredRow < _downloadList.Items.Count)
+                        _downloadList.Invalidate(_downloadList.Items[_hoveredRow].Bounds);
+                }
+            };
+            _downloadList.MouseLeave += (_, _) =>
+            {
+                int old = _hoveredRow;
+                _hoveredRow = -1;
+                if (old >= 0 && old < _downloadList.Items.Count)
+                    _downloadList.Invalidate(_downloadList.Items[old].Bounds);
+            };
         }
 
         private void DownloadList_DrawColumnHeader(object? sender, DrawListViewColumnHeaderEventArgs e)
         {
-            using var bg = new SolidBrush(DarkColors.Mantle);
+            using var bg = new LinearGradientBrush(e.Bounds, DarkColors.Mantle, DarkColors.Surface0, 90f);
             e.Graphics.FillRectangle(bg, e.Bounds);
 
-            e.Graphics.DrawLine(new Pen(DarkColors.Surface1), e.Bounds.Left, e.Bounds.Bottom - 1,
-                e.Bounds.Right, e.Bounds.Bottom - 1);
+            using var bottomPen = new Pen(DarkColors.Surface1);
+            e.Graphics.DrawLine(bottomPen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
 
-            var rect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, e.Header.Text, _downloadList.Font, rect,
-                DarkColors.Subtext0, TextFormatFlags.VerticalCenter | e.Header.TextAlign switch
-                {
-                    HorizontalAlignment.Right => TextFormatFlags.Right,
-                    HorizontalAlignment.Center => TextFormatFlags.HorizontalCenter,
-                    _ => TextFormatFlags.Left
-                });
+            var rect = new Rectangle(e.Bounds.X + 10, e.Bounds.Y, e.Bounds.Width - 10, e.Bounds.Height);
+            var flags = e.Header.TextAlign switch
+            {
+                HorizontalAlignment.Right => TextFormatFlags.Right,
+                HorizontalAlignment.Center => TextFormatFlags.HorizontalCenter,
+                _ => TextFormatFlags.Left
+            };
+            TextRenderer.DrawText(e.Graphics, e.Header.Text, new Font("Segoe UI Semibold", 9f), rect,
+                DarkColors.Subtext0, TextFormatFlags.VerticalCenter | flags);
         }
 
         private void DownloadList_DrawSubItem(object? sender, DrawListViewSubItemEventArgs e)
         {
             if (e.Item.Tag is not DownloadInfo info) return;
 
-            bool isSelected = (e.Item.Selected);
-            var bgColor = isSelected ? DarkColors.Surface1 : (e.ItemIndex % 2 == 0 ? DarkColors.Base : DarkColors.Mantle);
-            var fgColor = DarkColors.Text;
+            bool isSelected = e.Item.Selected;
+            bool isHovered = e.Item.Index == _hoveredRow;
+
+            Color bgColor;
+            if (isSelected)
+                bgColor = DarkColors.Surface1;
+            else if (isHovered)
+                bgColor = Color.FromArgb(28, 28, 40);
+            else
+                bgColor = e.Item.Index % 2 == 0 ? DarkColors.Base : DarkColors.Mantle;
 
             using var bgBrush = new SolidBrush(bgColor);
             e.Graphics.FillRectangle(bgBrush, e.Bounds);
 
-            var cellRect = new Rectangle(e.Bounds.X + 6, e.Bounds.Y, e.Bounds.Width - 12, e.Bounds.Height);
+            var cellRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height);
 
             switch (e.ColumnIndex)
             {
-                case 0: // File Name
-                    var statusIcon = info.Status switch
-                    {
-                        DownloadStatus.Downloading => "⬇",
-                        DownloadStatus.Paused => "⏸",
-                        DownloadStatus.Completed => "✓",
-                        DownloadStatus.Failed => "✗",
-                        DownloadStatus.Pending => "◎",
-                        DownloadStatus.Queued => "⋯",
-                        _ => ""
-                    };
-                    var iconColor = info.Status switch
-                    {
-                        DownloadStatus.Downloading => DarkColors.Blue,
-                        DownloadStatus.Completed => DarkColors.Green,
-                        DownloadStatus.Failed => DarkColors.Red,
-                        DownloadStatus.Paused => DarkColors.Yellow,
-                        _ => DarkColors.Subtext0
-                    };
-                    using (var iconBrush = new SolidBrush(iconColor))
-                    {
-                        var iconRect = new Rectangle(e.Bounds.X + 4, e.Bounds.Y + 2, 24, e.Bounds.Height - 4);
-                        TextRenderer.DrawText(e.Graphics, statusIcon, new Font("Segoe UI", 12f), iconRect,
-                            iconColor, TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
-                    }
-                    var textRect = new Rectangle(e.Bounds.X + 30, e.Bounds.Y, e.Bounds.Width - 36, e.Bounds.Height);
-                    TextRenderer.DrawText(e.Graphics, info.FileName, _downloadList.Font, textRect,
-                        fgColor, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
-                    break;
-
-                case 1: // Size
-                    var sizeText = info.FileSize > 0 ? FormatBytes(info.FileSize) : "—";
-                    TextRenderer.DrawText(e.Graphics, sizeText, _downloadList.Font, cellRect,
-                        DarkColors.Subtext0,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
-                    break;
-
-                case 2: // Progress
-                    DrawProgressBar(e.Graphics, e.Bounds, info);
-                    break;
-
-                case 3: // Speed
-                    var speedText = info.Status == DownloadStatus.Downloading ? FormatBytes(info.Speed) + "/s" : "—";
-                    TextRenderer.DrawText(e.Graphics, speedText, _downloadList.Font, cellRect,
-                        info.Status == DownloadStatus.Downloading ? DarkColors.Teal : DarkColors.Subtext0,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
-                    break;
-
-                case 4: // ETA
-                    var etaText = info.Status == DownloadStatus.Downloading && !string.IsNullOrEmpty(info.ETA) && info.ETA != "∞"
-                        ? info.ETA
-                        : "—";
-                    TextRenderer.DrawText(e.Graphics, etaText, _downloadList.Font, cellRect,
-                        DarkColors.Subtext0,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
-                    break;
-
-                case 5: // Status
-                    var statusText = info.Status.ToString();
-                    var statusColor = info.Status switch
-                    {
-                        DownloadStatus.Downloading => DarkColors.Blue,
-                        DownloadStatus.Completed => DarkColors.Green,
-                        DownloadStatus.Failed => DarkColors.Red,
-                        DownloadStatus.Paused => DarkColors.Yellow,
-                        _ => DarkColors.Subtext0
-                    };
-                    TextRenderer.DrawText(e.Graphics, statusText, _downloadList.Font, cellRect,
-                        statusColor,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
-                    break;
+                case 0: DrawFileNameColumn(e, info, cellRect); break;
+                case 1: DrawSizeColumn(e, info, cellRect); break;
+                case 2: DrawProgressColumn(e, info); break;
+                case 3: DrawSpeedColumn(e, info, cellRect); break;
+                case 4: DrawETAColumn(e, info, cellRect); break;
+                case 5: DrawStatusColumn(e, info, cellRect); break;
             }
 
             if (isSelected)
             {
-                using var selPen = new Pen(DarkColors.Blue, 1);
-                e.Graphics.DrawRectangle(selPen, e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, e.Bounds.Height - 1);
+                using var selPen = new Pen(DarkColors.Blue, 2);
+                e.Graphics.DrawRectangle(selPen, e.Bounds.X + 1, e.Bounds.Y + 1, e.Bounds.Width - 3, e.Bounds.Height - 3);
             }
         }
 
-        private void DrawProgressBar(Graphics g, Rectangle bounds, DownloadInfo info)
+        // ── Hovered row tracking ────────────────────────────────────────
+        private int _hoveredRow = -1;
+
+        private void DrawFileNameColumn(DrawListViewSubItemEventArgs e, DownloadInfo info, Rectangle cellRect)
         {
-            int barH = 18;
-            int barY = bounds.Y + (bounds.Height - barH) / 2;
-            var barRect = new Rectangle(bounds.X + 8, barY, bounds.Width - 16, barH);
-
-            // Track
-            using (var trackBrush = new SolidBrush(DarkColors.Surface0))
+            var (icon, iconColor) = info.Status switch
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                FillRoundedRect(g, trackBrush, barRect, 4);
-            }
+                DownloadStatus.Downloading => ("\u2B07", DarkColors.Blue),
+                DownloadStatus.Paused => ("\u23F8", DarkColors.Yellow),
+                DownloadStatus.Completed => ("\u2713", DarkColors.Green),
+                DownloadStatus.Failed => ("\u2717", DarkColors.Red),
+                DownloadStatus.Pending => ("\u25CE", DarkColors.Overlay1),
+                DownloadStatus.Queued => ("\u22EF", DarkColors.Overlay0),
+                _ => ("", DarkColors.Subtext0)
+            };
 
-            // Fill
-            float pct = (float)Math.Clamp(info.Progress, 0.0, 100.0);
-            if (pct > 0)
+            var iconRect = new Rectangle(e.Bounds.X + 4, e.Bounds.Y + 2, 26, e.Bounds.Height - 4);
+            using var iconFont = new Font("Segoe UI", 11f);
+            TextRenderer.DrawText(e.Graphics, icon, iconFont, iconRect,
+                iconColor, TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
+
+            var textRect = new Rectangle(e.Bounds.X + 32, e.Bounds.Y, e.Bounds.Width - 38, e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, info.FileName, e.Item.ListView!.Font, textRect,
+                DarkColors.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+        }
+
+        private static void DrawSizeColumn(DrawListViewSubItemEventArgs e, DownloadInfo info, Rectangle cellRect)
+        {
+            var sizeText = info.FileSize > 0 ? FormatBytes(info.FileSize) : "\u2014";
+            TextRenderer.DrawText(e.Graphics, sizeText, e.Item.ListView!.Font, cellRect,
+                DarkColors.Subtext1, TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+        }
+
+        private void DrawProgressColumn(DrawListViewSubItemEventArgs e, DownloadInfo info)
+        {
+            string key = info.Url;
+            float animatedPct = _animatedProgress.TryGetValue(key, out var ap) ? ap : (float)info.Progress;
+            animatedPct = Math.Clamp(animatedPct, 0f, 100f);
+
+            int barH = 20;
+            int barY = e.Bounds.Y + (e.Bounds.Height - barH) / 2;
+            int pad = 10;
+            var barRect = new Rectangle(e.Bounds.X + pad, barY, e.Bounds.Width - pad * 2, barH);
+
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            // Track background
+            using var trackPath = RoundedRect(barRect, 6);
+            using var trackBrush = new SolidBrush(DarkColors.Surface0);
+            g.FillPath(trackBrush, trackPath);
+
+            // Animated fill
+            if (animatedPct > 0.5f)
             {
-                int fillW = (int)((barRect.Width - 4) * (pct / 100f));
-                if (fillW > 0)
+                int fillW = (int)((barRect.Width - 4) * (animatedPct / 100f));
+                fillW = Math.Max(fillW, 12);
+                var fillRect = new Rectangle(barRect.X + 2, barRect.Y + 2, fillW, barRect.Height - 4);
+
+                Color barColor = info.Status switch
                 {
-                    var fillRect = new Rectangle(barRect.X + 2, barRect.Y + 2, fillW, barRect.Height - 4);
-                    var barColor = info.Status switch
-                    {
-                        DownloadStatus.Completed => DarkColors.Green,
-                        DownloadStatus.Failed => DarkColors.Red,
-                        _ => DarkColors.Mauve
-                    };
-                    using var fillBrush = new SolidBrush(barColor);
-                    FillRoundedRect(g, fillBrush, fillRect, 3);
+                    DownloadStatus.Completed => DarkColors.Green,
+                    DownloadStatus.Failed => DarkColors.Red,
+                    DownloadStatus.Paused => DarkColors.Yellow,
+                    _ => DarkColors.Mauve
+                };
+
+                // Gradient fill
+                Color gradEnd = Anim.Lerp(barColor, DarkColors.Surface0, 0.3f);
+                using var fillPath = RoundedRect(fillRect, 4);
+                using var gradBrush = new LinearGradientBrush(fillRect, barColor, gradEnd, LinearGradientMode.Horizontal);
+                g.FillPath(gradBrush, fillPath);
+
+                // Glow effect at leading edge
+                if (info.Status == DownloadStatus.Downloading && fillW > 20)
+                {
+                    using var glowBrush = new SolidBrush(Color.FromArgb(60, barColor));
+                    g.FillRectangle(glowBrush, new Rectangle(fillRect.Right - 8, fillRect.Y, 8, fillRect.Height));
                 }
             }
 
-            // Text
-            var pctText = $"{pct:F1}%";
-            TextRenderer.DrawText(g, pctText, new Font("Segoe UI", 8f, FontStyle.Bold), barRect,
-                DarkColors.Text,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
+            // Percentage text
+            var pctText = $"{animatedPct:F1}%";
+            using var textFont = new Font("Segoe UI Semibold", 8f);
+            TextRenderer.DrawText(g, pctText, textFont, barRect,
+                DarkColors.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
 
             g.SmoothingMode = SmoothingMode.Default;
         }
 
-        private static void FillRoundedRect(Graphics g, Brush brush, Rectangle rect, int radius)
+        private void DrawSpeedColumn(DrawListViewSubItemEventArgs e, DownloadInfo info, Rectangle cellRect)
         {
-            int d = radius * 2;
-            if (rect.Width <= 0 || rect.Height <= 0) return;
+            string key = info.Url;
+            float speed = _prevSpeed.TryGetValue(key, out var ps) ? ps : (float)info.Speed;
+            var speedText = info.Status == DownloadStatus.Downloading ? FormatBytes(speed) + "/s" : "\u2014";
+            var speedColor = info.Status == DownloadStatus.Downloading ? DarkColors.Teal : DarkColors.Overlay1;
+            TextRenderer.DrawText(e.Graphics, speedText, e.Item.ListView!.Font, cellRect,
+                speedColor, TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+        }
 
-            using var path = new GraphicsPath();
-            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
-            path.CloseFigure();
-            g.FillPath(brush, path);
+        private static void DrawETAColumn(DrawListViewSubItemEventArgs e, DownloadInfo info, Rectangle cellRect)
+        {
+            var etaText = info.Status == DownloadStatus.Downloading && !string.IsNullOrEmpty(info.ETA) && info.ETA != "\u221E"
+                ? info.ETA : "\u2014";
+            TextRenderer.DrawText(e.Graphics, etaText, e.Item.ListView!.Font, cellRect,
+                DarkColors.Subtext0, TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
+        }
+
+        private static void DrawStatusColumn(DrawListViewSubItemEventArgs e, DownloadInfo info, Rectangle cellRect)
+        {
+            var statusText = info.Status switch
+            {
+                DownloadStatus.Downloading => "Downloading",
+                DownloadStatus.Paused => "Paused",
+                DownloadStatus.Completed => "Done",
+                DownloadStatus.Failed => "Failed",
+                DownloadStatus.Pending => "Pending",
+                DownloadStatus.Queued => "Queued",
+                _ => info.Status.ToString()
+            };
+            var statusColor = info.Status switch
+            {
+                DownloadStatus.Downloading => DarkColors.Blue,
+                DownloadStatus.Completed => DarkColors.Green,
+                DownloadStatus.Failed => DarkColors.Red,
+                DownloadStatus.Paused => DarkColors.Yellow,
+                _ => DarkColors.Subtext0
+            };
+            TextRenderer.DrawText(e.Graphics, statusText, e.Item.ListView!.Font, cellRect,
+                statusColor, TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
         }
 
         // ── Status Strip ────────────────────────────────────────────────
@@ -479,39 +605,31 @@ namespace PyIDM
         {
             _statusStrip = new StatusStrip
             {
-                BackColor = DarkColors.Mantle,
+                BackColor = DarkColors.Crust,
                 SizingGrip = false,
-                Renderer = new DarkToolStripRenderer()
+                Renderer = new DarkStatusRenderer(),
+                Padding = new Padding(10, 2, 10, 2)
             };
 
-            _lblActive = new ToolStripStatusLabel("Active: 0") { ForeColor = DarkColors.Blue };
-            _lblPaused = new ToolStripStatusLabel("Paused: 0") { ForeColor = DarkColors.Yellow };
-            _lblCompleted = new ToolStripStatusLabel("Completed: 0") { ForeColor = DarkColors.Green };
-            _lblFailed = new ToolStripStatusLabel("Failed: 0") { ForeColor = DarkColors.Red };
+            _lblActive = new ToolStripStatusLabel("  \u25B6 Active: 0  ") { ForeColor = DarkColors.Blue };
+            _lblPaused = new ToolStripStatusLabel("  \u23F8 Paused: 0  ") { ForeColor = DarkColors.Yellow };
+            _lblCompleted = new ToolStripStatusLabel("  \u2713 Done: 0  ") { ForeColor = DarkColors.Green };
+            _lblFailed = new ToolStripStatusLabel("  \u2717 Failed: 0  ") { ForeColor = DarkColors.Red };
 
             var spacer = new ToolStripStatusLabel { Spring = true };
-
-            _lblSpeed = new ToolStripStatusLabel("Total: 0 B/s") { ForeColor = DarkColors.Teal };
+            _lblSpeed = new ToolStripStatusLabel("  \u2193 Total: 0 B/s  ") { ForeColor = DarkColors.Teal };
 
             _statusStrip.Items.AddRange(new ToolStripItem[]
             {
-                _lblActive, CreateSep(),
-                _lblPaused, CreateSep(),
-                _lblCompleted, CreateSep(),
-                _lblFailed, spacer,
-                _lblSpeed
+                _lblActive, _lblPaused, _lblCompleted, _lblFailed, spacer, _lblSpeed
             });
         }
-
-        private static ToolStripStatusLabel CreateSep()
-            => new("│") { ForeColor = DarkColors.Surface2 };
 
         // ── Engine Wiring ───────────────────────────────────────────────
         private void WireEngine()
         {
             _engine.OnUpdate += info =>
             {
-                // OnUpdate fires from a background thread; marshal to UI
                 if (InvokeRequired)
                     BeginInvoke(() => ApplyUpdate(info));
                 else
@@ -521,7 +639,6 @@ namespace PyIDM
 
         private void ApplyUpdate(DownloadInfo info)
         {
-            // Find existing item or add new
             ListViewItem? item = null;
             foreach (ListViewItem li in _downloadList.Items)
             {
@@ -536,30 +653,19 @@ namespace PyIDM
             {
                 item.Tag = info;
                 item.Text = info.FileName;
-                _downloadList.Invalidate();
             }
             else
             {
                 var newItem = new ListViewItem { Tag = info, Text = info.FileName };
                 _downloadList.Items.Add(newItem);
                 _allItems.Add(newItem);
-            }
-
-            UpdateStatusBar();
-        }
-
-        // ── Refresh Loop ────────────────────────────────────────────────
-        private void RefreshList()
-        {
-            UpdateStatusBar();
-
-            // Sync items from engine state if needed
-            foreach (ListViewItem li in _downloadList.Items)
-            {
-                if (li.Tag is DownloadInfo info)
-                    _downloadList.Invalidate(li.Bounds);
+                if (!_animatedProgress.ContainsKey(info.Url))
+                    _animatedProgress[info.Url] = 0f;
             }
         }
+
+        // ── Refresh ─────────────────────────────────────────────────────
+        private void RefreshList() { }
 
         private void UpdateStatusBar()
         {
@@ -571,21 +677,18 @@ namespace PyIDM
                 if (li.Tag is not DownloadInfo info) continue;
                 switch (info.Status)
                 {
-                    case DownloadStatus.Downloading:
-                        active++;
-                        totalSpeed += info.Speed;
-                        break;
+                    case DownloadStatus.Downloading: active++; totalSpeed += info.Speed; break;
                     case DownloadStatus.Paused: paused++; break;
                     case DownloadStatus.Completed: completed++; break;
                     case DownloadStatus.Failed: failed++; break;
                 }
             }
 
-            _lblActive.Text = $"Active: {active}";
-            _lblPaused.Text = $"Paused: {paused}";
-            _lblCompleted.Text = $"Completed: {completed}";
-            _lblFailed.Text = $"Failed: {failed}";
-            _lblSpeed.Text = $"Total: {FormatBytes(totalSpeed)}/s";
+            _lblActive.Text = $"  \u25B6 Active: {active}  ";
+            _lblPaused.Text = $"  \u23F8 Paused: {paused}  ";
+            _lblCompleted.Text = $"  \u2713 Done: {completed}  ";
+            _lblFailed.Text = $"  \u2717 Failed: {failed}  ";
+            _lblSpeed.Text = $"  \u2193 Total: {FormatBytes(totalSpeed)}/s  ";
         }
 
         // ── Actions ─────────────────────────────────────────────────────
@@ -593,31 +696,33 @@ namespace PyIDM
         {
             using var dlg = new Form
             {
-                Text = "Add Download",
-                Size = new Size(520, 260),
+                Text = "  New Download",
+                Size = new Size(540, 280),
                 StartPosition = FormStartPosition.CenterParent,
                 BackColor = DarkColors.Base,
                 ForeColor = DarkColors.Text,
                 FormBorderStyle = FormBorderStyle.FixedDialog,
                 MaximizeBox = false,
-                MinimizeBox = false
+                MinimizeBox = false,
+                Font = new Font("Segoe UI", 9f)
             };
 
-            var lblUrl = new Label { Text = "URL:", AutoSize = true, Location = new Point(16, 20), ForeColor = DarkColors.Subtext0 };
+            var lblUrl = new Label { Text = "URL:", AutoSize = true, Location = new Point(20, 22), ForeColor = DarkColors.Subtext0 };
             var txtUrl = new TextBox
             {
-                Location = new Point(16, 44),
-                Width = 470,
+                Location = new Point(20, 46),
+                Width = 480,
                 BackColor = DarkColors.Surface0,
                 ForeColor = DarkColors.Text,
-                BorderStyle = BorderStyle.FixedSingle
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Consolas", 10f)
             };
 
-            var lblCat = new Label { Text = "Category:", AutoSize = true, Location = new Point(16, 82), ForeColor = DarkColors.Subtext0 };
+            var lblCat = new Label { Text = "Category:", AutoSize = true, Location = new Point(20, 84), ForeColor = DarkColors.Subtext0 };
             var cmbCat = new ComboBox
             {
-                Location = new Point(16, 106),
-                Width = 200,
+                Location = new Point(20, 108),
+                Width = 220,
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 BackColor = DarkColors.Surface0,
                 ForeColor = DarkColors.Text,
@@ -628,26 +733,30 @@ namespace PyIDM
 
             var btnOk = new Button
             {
-                Text = "Download",
-                Location = new Point(280, 150),
-                Width = 100,
-                Height = 32,
+                Text = "\u2B07  Download",
+                Location = new Point(290, 155),
+                Width = 110,
+                Height = 36,
                 BackColor = DarkColors.Mauve,
-                ForeColor = DarkColors.Base,
+                ForeColor = DarkColors.Crust,
                 FlatStyle = FlatStyle.Flat,
-                DialogResult = DialogResult.OK
+                DialogResult = DialogResult.OK,
+                Font = new Font("Segoe UI Semibold", 9.5f)
             };
+            btnOk.FlatAppearance.BorderSize = 0;
+
             var btnCancel = new Button
             {
                 Text = "Cancel",
-                Location = new Point(390, 150),
-                Width = 100,
-                Height = 32,
+                Location = new Point(410, 155),
+                Width = 90,
+                Height = 36,
                 BackColor = DarkColors.Surface2,
                 ForeColor = DarkColors.Text,
                 FlatStyle = FlatStyle.Flat,
                 DialogResult = DialogResult.Cancel
             };
+            btnCancel.FlatAppearance.BorderSize = 0;
 
             dlg.Controls.AddRange(new Control[] { lblUrl, txtUrl, lblCat, cmbCat, btnOk, btnCancel });
             dlg.AcceptButton = btnOk;
@@ -673,21 +782,27 @@ namespace PyIDM
                 CreatedAt = DateTime.Now
             };
 
-            string id = _engine.StartDownload(info);
+            _engine.StartDownload(info);
 
             var item = new ListViewItem { Tag = info, Text = info.FileName };
             _downloadList.Items.Add(item);
             _allItems.Add(item);
-            UpdateStatusBar();
+            _animatedProgress[info.Url] = 0f;
+        }
+
+        public void StartDownloadFromUrl(string url)
+        {
+            if (InvokeRequired)
+                BeginInvoke(() => StartNewDownload(url, "General"));
+            else
+                StartNewDownload(url, "General");
         }
 
         private void PasteUrlFromClipboard()
         {
             string? text = Clipboard.GetText(TextDataFormat.Text);
             if (!string.IsNullOrWhiteSpace(text) && Uri.TryCreate(text.Trim(), UriKind.Absolute, out _))
-            {
                 StartNewDownload(text.Trim(), "General");
-            }
         }
 
         private void ImportUrlsFromFile()
@@ -702,7 +817,6 @@ namespace PyIDM
                 var urls = File.ReadAllLines(ofd.FileName)
                     .Select(l => l.Trim())
                     .Where(l => !string.IsNullOrEmpty(l) && Uri.TryCreate(l, UriKind.Absolute, out _));
-
                 foreach (string url in urls)
                     StartNewDownload(url, "General");
             }
@@ -716,10 +830,8 @@ namespace PyIDM
                 {
                     info.Status = DownloadStatus.Pending;
                     _engine.ResumeDownload(info.Url, info);
-                    _downloadList.Invalidate(item.Bounds);
                 }
             }
-            UpdateStatusBar();
         }
 
         private void PauseSelected()
@@ -727,12 +839,8 @@ namespace PyIDM
             foreach (ListViewItem item in _downloadList.SelectedItems)
             {
                 if (item.Tag is DownloadInfo info && info.Status == DownloadStatus.Downloading)
-                {
                     _engine.PauseDownload(info.Url);
-                    _downloadList.Invalidate(item.Bounds);
-                }
             }
-            UpdateStatusBar();
         }
 
         private void CancelSelected()
@@ -740,25 +848,16 @@ namespace PyIDM
             foreach (ListViewItem item in _downloadList.SelectedItems)
             {
                 if (item.Tag is DownloadInfo info)
-                {
                     _engine.CancelDownload(info.Url);
-                    _downloadList.Invalidate(item.Bounds);
-                }
             }
-            UpdateStatusBar();
         }
 
         private void DeleteSelected()
         {
             if (_downloadList.SelectedItems.Count == 0) return;
-
             var confirm = MessageBox.Show(
                 $"Delete {_downloadList.SelectedItems.Count} item(s)?",
-                "Confirm Delete",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question,
-                MessageBoxDefaultButton.Button2);
-
+                "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
 
             var toRemove = new List<ListViewItem>();
@@ -768,14 +867,12 @@ namespace PyIDM
                 {
                     _engine.CancelDownload(info.Url);
                     _allItems.Remove(item);
+                    _animatedProgress.Remove(info.Url);
+                    _prevSpeed.Remove(info.Url);
                 }
                 toRemove.Add(item);
             }
-
-            foreach (var item in toRemove)
-                _downloadList.Items.Remove(item);
-
-            UpdateStatusBar();
+            foreach (var item in toRemove) _downloadList.Items.Remove(item);
         }
 
         private void ResumeAll()
@@ -786,10 +883,8 @@ namespace PyIDM
                 {
                     info.Status = DownloadStatus.Pending;
                     _engine.ResumeDownload(info.Url, info);
-                    _downloadList.Invalidate(item.Bounds);
                 }
             }
-            UpdateStatusBar();
         }
 
         private void PauseAll()
@@ -797,12 +892,8 @@ namespace PyIDM
             foreach (ListViewItem item in _downloadList.Items)
             {
                 if (item.Tag is DownloadInfo info && info.Status == DownloadStatus.Downloading)
-                {
                     _engine.PauseDownload(info.Url);
-                    _downloadList.Invalidate(item.Bounds);
-                }
             }
-            UpdateStatusBar();
         }
 
         private void ClearCompleted()
@@ -813,28 +904,23 @@ namespace PyIDM
                 if (item.Tag is DownloadInfo info && info.Status == DownloadStatus.Completed)
                 {
                     _allItems.Remove(item);
+                    _animatedProgress.Remove(info.Url);
+                    _prevSpeed.Remove(info.Url);
                     toRemove.Add(item);
                 }
             }
-            foreach (var item in toRemove)
-                _downloadList.Items.Remove(item);
-
-            UpdateStatusBar();
+            foreach (var item in toRemove) _downloadList.Items.Remove(item);
         }
 
         private void CopySelectedUrl()
         {
-            if (_downloadList.SelectedItems.Count > 0 &&
-                _downloadList.SelectedItems[0].Tag is DownloadInfo info)
-            {
+            if (_downloadList.SelectedItems.Count > 0 && _downloadList.SelectedItems[0].Tag is DownloadInfo info)
                 Clipboard.SetText(info.Url);
-            }
         }
 
         private void OpenSelectedFolder()
         {
-            if (_downloadList.SelectedItems.Count > 0 &&
-                _downloadList.SelectedItems[0].Tag is DownloadInfo info)
+            if (_downloadList.SelectedItems.Count > 0 && _downloadList.SelectedItems[0].Tag is DownloadInfo info)
             {
                 string dir = Path.GetDirectoryName(info.FilePath) ?? info.FilePath;
                 if (Directory.Exists(dir))
@@ -845,24 +931,20 @@ namespace PyIDM
         private void SelectAllItems()
         {
             _downloadList.BeginUpdate();
-            foreach (ListViewItem item in _downloadList.Items)
-                item.Selected = true;
+            foreach (ListViewItem item in _downloadList.Items) item.Selected = true;
             _downloadList.EndUpdate();
         }
 
         private void ShowSettings()
         {
-            MessageBox.Show("Settings dialog coming soon.", "Settings",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show("Settings dialog coming soon.", "Settings", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private static void ShowAbout()
         {
             MessageBox.Show(
-                "PyIDM — Python Internet Download Manager\n\nA lightweight, fast download manager built with C#.\n\n© 2026 PyIDM Team",
-                "About PyIDM",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
+                "PyIDM \u2014 Internet Download Manager\n\nA lightweight, fast download manager built with C#.\nFeatures multi-threaded downloads, pause/resume, and Chrome extension support.\n\n\u00A9 2026 PyIDM Team",
+                "About PyIDM", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         // ── Keyboard ────────────────────────────────────────────────────
@@ -874,36 +956,36 @@ namespace PyIDM
             else if (e.KeyCode == Keys.Delete) { DeleteSelected(); e.Handled = true; }
         }
 
-        // ── Formatting Helpers ──────────────────────────────────────────
+        // ── Helpers ─────────────────────────────────────────────────────
         private static string FormatBytes(double bytes)
         {
             string[] units = { "B", "KB", "MB", "GB", "TB" };
             double val = bytes;
-            int unitIdx = 0;
-            while (val >= 1024 && unitIdx < units.Length - 1)
-            {
-                val /= 1024;
-                unitIdx++;
-            }
-            return $"{val:F1} {units[unitIdx]}";
+            int i = 0;
+            while (val >= 1024 && i < units.Length - 1) { val /= 1024; i++; }
+            return $"{val:F1} {units[i]}";
         }
 
-        private static string FormatTimeSpan(TimeSpan ts)
+        private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
         {
-            if (ts.TotalHours >= 1)
-                return $"{(int)ts.TotalHours}h {ts.Minutes:D2}m";
-            if (ts.TotalMinutes >= 1)
-                return $"{(int)ts.TotalMinutes}m {ts.Seconds:D2}s";
-            return $"{(int)ts.TotalSeconds}s";
+            int d = radius * 2;
+            var path = new GraphicsPath();
+            if (bounds.Width <= 0 || bounds.Height <= 0) return path;
+            path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+            path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+            path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
         }
 
-        // ── Cleanup ─────────────────────────────────────────────────────
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
                 _refreshTimer.Stop();
                 _refreshTimer.Dispose();
+                _engine.StopApiServer();
             }
             base.Dispose(disposing);
         }
